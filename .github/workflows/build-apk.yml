@@ -29,8 +29,8 @@ jobs:
                   applicationId = "com.win10cloud.mobile"
                   minSdk = 26
                   targetSdk = 34
-                  versionCode = 1
-                  versionName = "1.0.0"
+                  versionCode = 2
+                  versionName = "2.0.0"
               }
 
               // Signing values come ONLY from environment variables (set by CI secrets or your shell).
@@ -87,11 +87,6 @@ jobs:
               <uses-permission android:name="android.permission.INTERNET" />
               <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
-              <queries>
-                  <package android:name="com.microsoft.rdc.androidx" />
-                  <package android:name="com.tailscale.ipn" />
-              </queries>
-
               <application
                   android:allowBackup="false"
                   android:icon="@mipmap/ic_launcher"
@@ -104,6 +99,7 @@ jobs:
                   <activity
                       android:name=".MainActivity"
                       android:exported="true"
+                      android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden"
                       android:windowSoftInputMode="adjustResize">
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN" />
@@ -117,114 +113,159 @@ jobs:
           cat > app/src/main/java/com/win10cloud/mobile/MainActivity.kt <<'EOF_3'
           package com.win10cloud.mobile
 
+          import android.annotation.SuppressLint
+          import android.app.DownloadManager
           import android.content.ActivityNotFoundException
-          import android.content.Intent
           import android.net.Uri
           import android.os.Bundle
+          import android.os.Environment
+          import android.view.View
+          import android.view.WindowManager
+          import android.webkit.ValueCallback
+          import android.webkit.URLUtil
+          import android.webkit.WebChromeClient
+          import android.webkit.WebResourceRequest
+          import android.webkit.WebView
+          import android.webkit.WebViewClient
+          import android.widget.Toast
+          import androidx.activity.OnBackPressedCallback
+          import androidx.activity.result.contract.ActivityResultContracts
           import androidx.appcompat.app.AppCompatActivity
+          import androidx.core.view.WindowCompat
+          import androidx.core.view.WindowInsetsCompat
+          import androidx.core.view.WindowInsetsControllerCompat
           import com.win10cloud.mobile.databinding.ActivityMainBinding
-          import java.util.concurrent.Executors
 
           class MainActivity : AppCompatActivity() {
 
               private lateinit var b: ActivityMainBinding
               private lateinit var store: ProfileStore
-              private val io = Executors.newSingleThreadExecutor()
+              private var allowedHost: String? = null
+              private var pendingChooser: ValueCallback<Array<Uri>>? = null
 
-              private companion object {
-                  const val RDP_CLIENT = "com.microsoft.rdc.androidx"
-                  const val VPN_APP = "com.tailscale.ipn"
-              }
+              private val chooserLauncher =
+                  registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
+                      pendingChooser?.onReceiveValue(
+                          WebChromeClient.FileChooserParams.parseResult(r.resultCode, r.data)
+                      )
+                      pendingChooser = null
+                  }
 
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
                   b = ActivityMainBinding.inflate(layoutInflater)
                   setContentView(b.root)
                   store = ProfileStore(this)
+                  b.inputUrl.setText(store.url)
+                  configureWebView()
+                  b.btnConnect.setOnClickListener { connect() }
 
-                  b.inputHost.setText(store.host)
-                  b.inputPort.setText(store.port.toString())
-                  b.inputUser.setText(store.user)
-
-                  b.btnSave.setOnClickListener { readInput()?.let { save(it); status(getString(R.string.saved)) } }
-                  b.btnCheck.setOnClickListener { readInput()?.let { checkServer(it) } }
-                  b.btnConnect.setOnClickListener { readInput()?.let { save(it); connect(it) } }
-                  b.btnVpn.setOnClickListener { openApp(VPN_APP, R.string.no_vpn) }
-                  b.btnInstall.setOnClickListener { openStore(RDP_CLIENT) }
+                  onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+                      override fun handleOnBackPressed() {
+                          if (b.web.visibility == View.VISIBLE) showSetup() else finish()
+                      }
+                  })
               }
 
               override fun onDestroy() {
-                  io.shutdownNow()
+                  b.web.destroy()
                   super.onDestroy()
               }
 
-              private data class Input(val host: String, val port: Int, val user: String)
-
-              private fun readInput(): Input? {
-                  val host = b.inputHost.text.toString().trim()
-                  val port = b.inputPort.text.toString().trim().toIntOrNull() ?: -1
-                  val user = b.inputUser.text.toString().trim()
-                  return when {
-                      !RdpUri.isValidHost(host) -> { status(getString(R.string.err_host)); null }
-                      !RdpUri.isValidPort(port) -> { status(getString(R.string.err_port)); null }
-                      !RdpUri.isValidUser(user) -> { status(getString(R.string.err_user)); null }
-                      else -> Input(host, port, user)
+              @SuppressLint("SetJavaScriptEnabled")
+              private fun configureWebView() {
+                  with(b.web.settings) {
+                      javaScriptEnabled = true
+                      domStorageEnabled = true
+                      mediaPlaybackRequiresUserGesture = false
+                      allowFileAccess = false
+                      allowContentAccess = false
+                      mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_NEVER_ALLOW
                   }
-              }
 
-              private fun save(i: Input) {
-                  store.host = i.host; store.port = i.port; store.user = i.user
-              }
+                  // Stay inside the gateway: any other host is blocked.
+                  b.web.webViewClient = object : WebViewClient() {
+                      override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                          val u = request.url
+                          return !(u.scheme == "https" && u.host == allowedHost)
+                      }
+                  }
 
-              private fun checkServer(i: Input) {
-                  status(getString(R.string.checking))
-                  io.execute {
-                      val r = Reachability.check(i.host, i.port)
-                      runOnUiThread {
-                          if (isFinishing) return@runOnUiThread
-                          status(
-                              if (r.isSuccess) getString(R.string.reachable, i.port)
-                              else getString(R.string.unreachable, r.exceptionOrNull()?.message ?: "?")
-                          )
+                  // File upload (phone -> Windows) through Guacamole's file transfer.
+                  b.web.webChromeClient = object : WebChromeClient() {
+                      override fun onShowFileChooser(
+                          webView: WebView,
+                          filePathCallback: ValueCallback<Array<Uri>>,
+                          fileChooserParams: WebChromeClient.FileChooserParams
+                      ): Boolean {
+                          pendingChooser?.onReceiveValue(null)
+                          pendingChooser = filePathCallback
+                          return try {
+                              chooserLauncher.launch(fileChooserParams.createIntent())
+                              true
+                          } catch (e: ActivityNotFoundException) {
+                              pendingChooser = null
+                              filePathCallback.onReceiveValue(null)
+                              false
+                          }
+                      }
+                  }
+
+                  // File download (Windows -> phone).
+                  b.web.setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
+                      if (!url.startsWith("https://")) {
+                          Toast.makeText(this, R.string.download_blocked, Toast.LENGTH_LONG).show()
+                      } else {
+                          val name = URLUtil.guessFileName(url, contentDisposition, mimeType)
+                          val req = DownloadManager.Request(Uri.parse(url))
+                              .setMimeType(mimeType)
+                              .setTitle(name)
+                              .addRequestHeader("User-Agent", userAgent)
+                              .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                              .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, name)
+                          (getSystemService(DOWNLOAD_SERVICE) as DownloadManager).enqueue(req)
                       }
                   }
               }
 
-              /**
-               * Launching the same profile again re-attaches to the disconnected Windows
-               * session (Windows keeps it alive), which is the "reconnect" behaviour.
-               */
-              private fun connect(i: Input) {
-                  if (!isInstalled(RDP_CLIENT)) { status(getString(R.string.no_client)); return }
-                  try {
-                      val intent = Intent(Intent.ACTION_VIEW, Uri.parse(RdpUri.build(i.host, i.port, i.user)))
-                          .setPackage(RDP_CLIENT)
-                      startActivity(intent)
-                  } catch (e: ActivityNotFoundException) {
-                      status(getString(R.string.launch_failed))
-                  } catch (e: IllegalArgumentException) {
-                      status(getString(R.string.launch_failed))
+              private fun connect() {
+                  val url = UrlRules.normalize(b.inputUrl.text.toString())
+                  if (url == null) {
+                      b.status.text = getString(R.string.err_url)
+                      return
+                  }
+                  store.url = url
+                  allowedHost = UrlRules.hostOf(url)
+                  b.status.text = ""
+                  showWeb(url)
+              }
+
+              private fun showWeb(url: String) {
+                  b.setupRoot.visibility = View.GONE
+                  b.web.visibility = View.VISIBLE
+                  window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                  systemBars(hide = true)
+                  b.web.loadUrl(url)
+              }
+
+              /** Leaving the page ends the gateway connection; the Windows session stays alive for reconnecting. */
+              private fun showSetup() {
+                  b.web.loadUrl("about:blank")
+                  b.web.visibility = View.GONE
+                  b.setupRoot.visibility = View.VISIBLE
+                  window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                  systemBars(hide = false)
+              }
+
+              private fun systemBars(hide: Boolean) {
+                  val c = WindowCompat.getInsetsController(window, window.decorView)
+                  if (hide) {
+                      c.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                      c.hide(WindowInsetsCompat.Type.systemBars())
+                  } else {
+                      c.show(WindowInsetsCompat.Type.systemBars())
                   }
               }
-
-              private fun isInstalled(pkg: String): Boolean = try {
-                  packageManager.getPackageInfo(pkg, 0); true
-              } catch (e: Exception) { false }
-
-              private fun openApp(pkg: String, missing: Int) {
-                  val intent = packageManager.getLaunchIntentForPackage(pkg)
-                  if (intent == null) { status(getString(missing)); openStore(pkg) } else startActivity(intent)
-              }
-
-              private fun openStore(pkg: String) {
-                  try {
-                      startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=$pkg")))
-                  } catch (e: ActivityNotFoundException) {
-                      startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://play.google.com/store/apps/details?id=$pkg")))
-                  }
-              }
-
-              private fun status(msg: String) { b.status.text = msg }
           }
           EOF_3
           mkdir -p app/src/main/java/com/win10cloud/mobile
@@ -233,78 +274,42 @@ jobs:
 
           import android.content.Context
 
-          /** Stores NON-secret connection details only (host, port, username). */
+          /** Stores only the (non-secret) gateway address. Passwords are never stored. */
           class ProfileStore(context: Context) {
               private val prefs = context.getSharedPreferences("profile", Context.MODE_PRIVATE)
 
-              var host: String
-                  get() = prefs.getString("host", "") ?: ""
-                  set(v) = prefs.edit().putString("host", v).apply()
-
-              var port: Int
-                  get() = prefs.getInt("port", 3389)
-                  set(v) = prefs.edit().putInt("port", v).apply()
-
-              var user: String
-                  get() = prefs.getString("user", "") ?: ""
-                  set(v) = prefs.edit().putString("user", v).apply()
+              var url: String
+                  get() = prefs.getString("url", "") ?: ""
+                  set(v) = prefs.edit().putString("url", v).apply()
           }
           EOF_4
           mkdir -p app/src/main/java/com/win10cloud/mobile
-          cat > app/src/main/java/com/win10cloud/mobile/RdpUri.kt <<'EOF_5'
+          cat > app/src/main/java/com/win10cloud/mobile/UrlRules.kt <<'EOF_5'
           package com.win10cloud.mobile
 
-          import java.net.URLEncoder
+          import java.net.URI
+          import java.net.URISyntaxException
 
-          /** Pure-Kotlin helpers (no Android classes) so they can be unit tested on the JVM. */
-          object RdpUri {
-
-              private val HOST_REGEX = Regex("^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
-
-              fun isValidHost(host: String): Boolean = HOST_REGEX.matches(host.trim())
-
-              fun isValidPort(port: Int): Boolean = port in 1..65535
-
-              fun isValidUser(user: String): Boolean = user.trim().isNotEmpty() && user.length <= 104
-
-              private fun enc(value: String): String =
-                  URLEncoder.encode(value, "UTF-8").replace("+", "%20")
-
-              /**
-               * Builds the rdp:// URI understood by the official Microsoft Remote Desktop
-               * Android client. No password is ever placed in the URI.
-               */
-              fun build(host: String, port: Int, user: String): String {
-                  require(isValidHost(host)) { "invalid host" }
-                  require(isValidPort(port)) { "invalid port" }
-                  require(isValidUser(user)) { "invalid user" }
-                  return "rdp://full%20address=s:${host.trim()}:$port" +
-                      "&username=s:${enc(user.trim())}" +
-                      "&screen%20mode%20id=i:2" +
-                      "&redirectclipboard=i:1" +
-                      "&authentication%20level=i:2"
+          /** Pure-Kotlin URL validation, unit tested on the JVM. Only HTTPS is accepted. */
+          object UrlRules {
+              fun normalize(input: String): String? {
+                  var s = input.trim()
+                  if (s.isEmpty()) return null
+                  if (!s.contains("://")) s = "https://$s"
+                  if (!s.startsWith("https://", ignoreCase = true)) return null
+                  return try {
+                      val host = URI(s).host
+                      if (host.isNullOrBlank()) null else s
+                  } catch (e: URISyntaxException) {
+                      null
+                  }
               }
+
+              fun hostOf(url: String): String? = try { URI(url).host } catch (e: URISyntaxException) { null }
           }
           EOF_5
-          mkdir -p app/src/main/java/com/win10cloud/mobile
-          cat > app/src/main/java/com/win10cloud/mobile/Reachability.kt <<'EOF_6'
-          package com.win10cloud.mobile
-
-          import java.net.InetSocketAddress
-          import java.net.Socket
-
-          /** TCP reachability probe. Must be called off the main thread. */
-          object Reachability {
-              fun check(host: String, port: Int, timeoutMs: Int = 5000): Result<Unit> = try {
-                  Socket().use { it.connect(InetSocketAddress(host, port), timeoutMs) }
-                  Result.success(Unit)
-              } catch (e: Exception) {
-                  Result.failure(e)
-              }
-          }
-          EOF_6
           mkdir -p app/src/main/res/drawable
-          cat > app/src/main/res/drawable/ic_launcher_foreground.xml <<'EOF_7'
+          cat > app/src/main/res/drawable/ic_launcher_foreground.xml <<'EOF_6'
           <vector xmlns:android="http://schemas.android.com/apk/res/android"
               android:width="108dp" android:height="108dp"
               android:viewportWidth="108" android:viewportHeight="108">
@@ -313,235 +318,166 @@ jobs:
               <path android:fillColor="@color/icon_fg" android:pathData="M30,56 L52,56 L52,77 L30,74 Z" />
               <path android:fillColor="@color/icon_fg" android:pathData="M56,56 L80,56 L80,81 L56,77.5 Z" />
           </vector>
-          EOF_7
+          EOF_6
           mkdir -p app/src/main/res/layout
-          cat > app/src/main/res/layout/activity_main.xml <<'EOF_8'
+          cat > app/src/main/res/layout/activity_main.xml <<'EOF_7'
           <?xml version="1.0" encoding="utf-8"?>
-          <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
-              xmlns:app="http://schemas.android.com/apk/res-auto"
+          <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
               android:layout_width="match_parent"
-              android:layout_height="match_parent"
-              android:fillViewport="true">
+              android:layout_height="match_parent">
 
-              <LinearLayout
+              <ScrollView
+                  android:id="@+id/setupRoot"
                   android:layout_width="match_parent"
-                  android:layout_height="wrap_content"
-                  android:orientation="vertical"
-                  android:padding="20dp">
+                  android:layout_height="match_parent"
+                  android:fillViewport="true">
 
-                  <TextView
+                  <LinearLayout
                       android:layout_width="match_parent"
                       android:layout_height="wrap_content"
-                      android:text="@string/title"
-                      android:textAppearance="?attr/textAppearanceHeadlineSmall"
-                      android:layout_marginBottom="16dp" />
+                      android:orientation="vertical"
+                      android:padding="20dp">
 
-                  <com.google.android.material.textfield.TextInputLayout
-                      android:layout_width="match_parent"
-                      android:layout_height="wrap_content"
-                      android:hint="@string/hint_host">
-                      <com.google.android.material.textfield.TextInputEditText
-                          android:id="@+id/inputHost"
+                      <TextView
                           android:layout_width="match_parent"
                           android:layout_height="wrap_content"
-                          android:inputType="textUri"
-                          android:layoutDirection="ltr" />
-                  </com.google.android.material.textfield.TextInputLayout>
+                          android:text="@string/title"
+                          android:textAppearance="?attr/textAppearanceHeadlineSmall"
+                          android:layout_marginBottom="16dp" />
 
-                  <com.google.android.material.textfield.TextInputLayout
-                      android:layout_width="match_parent"
-                      android:layout_height="wrap_content"
-                      android:layout_marginTop="8dp"
-                      android:hint="@string/hint_port">
-                      <com.google.android.material.textfield.TextInputEditText
-                          android:id="@+id/inputPort"
+                      <com.google.android.material.textfield.TextInputLayout
                           android:layout_width="match_parent"
                           android:layout_height="wrap_content"
-                          android:inputType="number"
-                          android:layoutDirection="ltr" />
-                  </com.google.android.material.textfield.TextInputLayout>
+                          android:hint="@string/hint_url">
+                          <com.google.android.material.textfield.TextInputEditText
+                              android:id="@+id/inputUrl"
+                              android:layout_width="match_parent"
+                              android:layout_height="wrap_content"
+                              android:inputType="textUri"
+                              android:layoutDirection="ltr" />
+                      </com.google.android.material.textfield.TextInputLayout>
 
-                  <com.google.android.material.textfield.TextInputLayout
-                      android:layout_width="match_parent"
-                      android:layout_height="wrap_content"
-                      android:layout_marginTop="8dp"
-                      android:hint="@string/hint_user">
-                      <com.google.android.material.textfield.TextInputEditText
-                          android:id="@+id/inputUser"
+                      <TextView
                           android:layout_width="match_parent"
                           android:layout_height="wrap_content"
-                          android:inputType="text"
-                          android:layoutDirection="ltr" />
-                  </com.google.android.material.textfield.TextInputLayout>
+                          android:layout_marginTop="8dp"
+                          android:text="@string/note"
+                          android:textAppearance="?attr/textAppearanceBodySmall" />
 
-                  <TextView
-                      android:layout_width="match_parent"
-                      android:layout_height="wrap_content"
-                      android:layout_marginTop="8dp"
-                      android:text="@string/note_password"
-                      android:textAppearance="?attr/textAppearanceBodySmall" />
+                      <com.google.android.material.button.MaterialButton
+                          android:id="@+id/btnConnect"
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:layout_marginTop="16dp"
+                          android:text="@string/btn_connect" />
 
-                  <com.google.android.material.button.MaterialButton
-                      android:id="@+id/btnSave"
-                      style="@style/Widget.Material3.Button.OutlinedButton"
-                      android:layout_width="match_parent"
-                      android:layout_height="wrap_content"
-                      android:layout_marginTop="16dp"
-                      android:text="@string/btn_save" />
+                      <TextView
+                          android:id="@+id/status"
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:layout_marginTop="16dp"
+                          android:textAppearance="?attr/textAppearanceBodyMedium" />
+                  </LinearLayout>
+              </ScrollView>
 
-                  <com.google.android.material.button.MaterialButton
-                      android:id="@+id/btnCheck"
-                      style="@style/Widget.Material3.Button.OutlinedButton"
-                      android:layout_width="match_parent"
-                      android:layout_height="wrap_content"
-                      android:layout_marginTop="8dp"
-                      android:text="@string/btn_check" />
-
-                  <com.google.android.material.button.MaterialButton
-                      android:id="@+id/btnConnect"
-                      android:layout_width="match_parent"
-                      android:layout_height="wrap_content"
-                      android:layout_marginTop="8dp"
-                      android:text="@string/btn_connect" />
-
-                  <com.google.android.material.button.MaterialButton
-                      android:id="@+id/btnVpn"
-                      style="@style/Widget.Material3.Button.TextButton"
-                      android:layout_width="match_parent"
-                      android:layout_height="wrap_content"
-                      android:layout_marginTop="8dp"
-                      android:text="@string/btn_vpn" />
-
-                  <com.google.android.material.button.MaterialButton
-                      android:id="@+id/btnInstall"
-                      style="@style/Widget.Material3.Button.TextButton"
-                      android:layout_width="match_parent"
-                      android:layout_height="wrap_content"
-                      android:text="@string/btn_install" />
-
-                  <TextView
-                      android:id="@+id/status"
-                      android:layout_width="match_parent"
-                      android:layout_height="wrap_content"
-                      android:layout_marginTop="16dp"
-                      android:textAppearance="?attr/textAppearanceBodyMedium" />
-              </LinearLayout>
-          </ScrollView>
+              <WebView
+                  android:id="@+id/web"
+                  android:layout_width="match_parent"
+                  android:layout_height="match_parent"
+                  android:visibility="gone" />
+          </FrameLayout>
+          EOF_7
+          mkdir -p app/src/main/res/mipmap-anydpi-v26
+          cat > app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml <<'EOF_8'
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@color/icon_bg" />
+              <foreground android:drawable="@drawable/ic_launcher_foreground" />
+          </adaptive-icon>
           EOF_8
           mkdir -p app/src/main/res/mipmap-anydpi-v26
-          cat > app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml <<'EOF_9'
+          cat > app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml <<'EOF_9'
           <?xml version="1.0" encoding="utf-8"?>
           <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
               <background android:drawable="@color/icon_bg" />
               <foreground android:drawable="@drawable/ic_launcher_foreground" />
           </adaptive-icon>
           EOF_9
-          mkdir -p app/src/main/res/mipmap-anydpi-v26
-          cat > app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml <<'EOF_10'
-          <?xml version="1.0" encoding="utf-8"?>
-          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
-              <background android:drawable="@color/icon_bg" />
-              <foreground android:drawable="@drawable/ic_launcher_foreground" />
-          </adaptive-icon>
-          EOF_10
           mkdir -p app/src/main/res/values
-          cat > app/src/main/res/values/colors.xml <<'EOF_11'
+          cat > app/src/main/res/values/colors.xml <<'EOF_10'
           <resources>
               <color name="brand">#0F6CBD</color>
               <color name="icon_bg">#0F6CBD</color>
               <color name="icon_fg">#FFFFFF</color>
           </resources>
-          EOF_11
+          EOF_10
           mkdir -p app/src/main/res/values
-          cat > app/src/main/res/values/strings.xml <<'EOF_12'
+          cat > app/src/main/res/values/strings.xml <<'EOF_11'
           <resources>
               <string name="app_name">Win10 Cloud Mobile</string>
-              <string name="title">اتصال بويندوز 10 السحابي</string>
-              <string name="hint_host">عنوان الخادم (اسم Tailscale أو IP خاص)</string>
-              <string name="hint_port">المنفذ (3389)</string>
-              <string name="hint_user">اسم مستخدم ويندوز</string>
-              <string name="btn_save">حفظ الإعدادات</string>
-              <string name="btn_check">فحص الاتصال بالخادم</string>
-              <string name="btn_connect">اتصال / إعادة الاتصال بالجلسة</string>
-              <string name="btn_vpn">فتح Tailscale</string>
-              <string name="btn_install">تثبيت عميل Microsoft Remote Desktop</string>
-              <string name="note_password">كلمة المرور لا تُخزَّن في التطبيق؛ يطلبها عميل Remote Desktop عند الاتصال.</string>
-              <string name="err_host">عنوان الخادم غير صالح</string>
-              <string name="err_port">المنفذ يجب أن يكون بين 1 و 65535</string>
-              <string name="err_user">أدخل اسم المستخدم</string>
-              <string name="saved">تم الحفظ</string>
-              <string name="checking">جارٍ الفحص…</string>
-              <string name="reachable">الخادم يستجيب على المنفذ %1$d</string>
-              <string name="unreachable">لا يمكن الوصول إلى الخادم. تأكد أن Tailscale متصل وأن الجهاز يعمل. (%1$s)</string>
-              <string name="no_client">عميل Microsoft Remote Desktop غير مثبت</string>
-              <string name="no_vpn">تطبيق Tailscale غير مثبت</string>
-              <string name="launch_failed">تعذر فتح عميل Remote Desktop</string>
+              <string name="title">ويندوز 10 السحابي</string>
+              <string name="hint_url">عنوان البوابة (https://...)</string>
+              <string name="note">بعد تسجيل الدخول يظهر سطح مكتب ويندوز داخل التطبيق. زر الرجوع يقطع الاتصال، وجلسة ويندوز تبقى شغالة لتعود إليها. كلمة المرور لا تُخزَّن في التطبيق.</string>
+              <string name="btn_connect">اتصال</string>
+              <string name="err_url">العنوان غير صالح. يجب أن يكون https</string>
+              <string name="download_blocked">التحميل مسموح عبر https فقط</string>
           </resources>
-          EOF_12
+          EOF_11
           mkdir -p app/src/main/res/values
-          cat > app/src/main/res/values/themes.xml <<'EOF_13'
+          cat > app/src/main/res/values/themes.xml <<'EOF_12'
           <resources>
               <style name="Theme.Win10CloudMobile" parent="Theme.Material3.DayNight.NoActionBar">
                   <item name="colorPrimary">@color/brand</item>
               </style>
           </resources>
-          EOF_13
+          EOF_12
           mkdir -p app/src/main/res/xml
-          cat > app/src/main/res/xml/network_security_config.xml <<'EOF_14'
+          cat > app/src/main/res/xml/network_security_config.xml <<'EOF_13'
           <?xml version="1.0" encoding="utf-8"?>
           <network-security-config>
               <base-config cleartextTrafficPermitted="false" />
           </network-security-config>
-          EOF_14
+          EOF_13
           mkdir -p app/src/test/java/com/win10cloud/mobile
-          cat > app/src/test/java/com/win10cloud/mobile/RdpUriTest.kt <<'EOF_15'
+          cat > app/src/test/java/com/win10cloud/mobile/UrlRulesTest.kt <<'EOF_14'
           package com.win10cloud.mobile
 
           import org.junit.Assert.*
           import org.junit.Test
 
-          class RdpUriTest {
-              @Test fun validHosts() {
-                  assertTrue(RdpUri.isValidHost("win10-vm.tailnet.ts.net"))
-                  assertTrue(RdpUri.isValidHost("100.64.1.2"))
+          class UrlRulesTest {
+              @Test fun addsHttpsWhenMissing() {
+                  assertEquals("https://gw.example.com", UrlRules.normalize("gw.example.com"))
               }
-              @Test fun invalidHosts() {
-                  assertFalse(RdpUri.isValidHost(""))
-                  assertFalse(RdpUri.isValidHost("bad host"))
-                  assertFalse(RdpUri.isValidHost("a&b=c"))
+              @Test fun keepsValidHttps() {
+                  assertEquals("https://a.b/guacamole/", UrlRules.normalize("  https://a.b/guacamole/ "))
               }
-              @Test fun ports() {
-                  assertTrue(RdpUri.isValidPort(3389))
-                  assertFalse(RdpUri.isValidPort(0))
-                  assertFalse(RdpUri.isValidPort(70000))
+              @Test fun rejectsPlainHttp() {
+                  assertNull(UrlRules.normalize("http://gw.example.com"))
               }
-              @Test fun uriHasNoPasswordAndEncodesUser() {
-                  val u = RdpUri.build("100.64.1.2", 3389, "DOMAIN\\my user")
-                  assertTrue(u.startsWith("rdp://full%20address=s:100.64.1.2:3389"))
-                  assertTrue(u.contains("username=s:DOMAIN%5Cmy%20user"))
-                  assertFalse(u.contains("password"))
+              @Test fun rejectsEmptyAndGarbage() {
+                  assertNull(UrlRules.normalize(""))
+                  assertNull(UrlRules.normalize("https://"))
+                  assertNull(UrlRules.normalize("javascript:alert(1)"))
               }
-              @Test(expected = IllegalArgumentException::class) fun rejectsBadHost() {
-                  RdpUri.build("x y", 3389, "u")
+              @Test fun extractsHost() {
+                  assertEquals("gw.example.com", UrlRules.hostOf("https://gw.example.com/x"))
               }
           }
-          EOF_15
-          mkdir -p .
-          cat > build.gradle.kts <<'EOF_16'
+          EOF_14
+          cat > build.gradle.kts <<'EOF_15'
           plugins {
               id("com.android.application") version "8.5.2" apply false
               id("org.jetbrains.kotlin.android") version "1.9.24" apply false
           }
-          EOF_16
-          mkdir -p .
-          cat > gradle.properties <<'EOF_17'
+          EOF_15
+          cat > gradle.properties <<'EOF_16'
           org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
           android.useAndroidX=true
           android.nonTransitiveRClass=true
           kotlin.code.style=official
-          EOF_17
-          mkdir -p .
-          cat > settings.gradle.kts <<'EOF_18'
+          EOF_16
+          cat > settings.gradle.kts <<'EOF_17'
           pluginManagement {
               repositories {
                   google()
@@ -558,7 +494,7 @@ jobs:
           }
           rootProject.name = "Win10-Cloud-Mobile"
           include(":app")
-          EOF_18
+          EOF_17
           gradle --no-daemon testDebugUnitTest assembleDebug
       - uses: actions/upload-artifact@v4
         with:
